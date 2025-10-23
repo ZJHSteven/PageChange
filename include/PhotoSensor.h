@@ -76,11 +76,13 @@ class PhotoSensor {
   const bool activeLow_;
   const unsigned long debounceMs_;
 
+  // 以下状态变量用于记录当前的稳定状态、待确认状态以及时间戳，以支持消抖逻辑。
   bool currentActive_{false};
   bool pendingActive_{false};
   bool lastStableActive_{false};
   unsigned long lastChangeTime_{0};
 
+  // 事件标记在被主流程读取并消费后会被重置，确保不会重复触发同一动作。
   bool triggerEvent_{false};
   bool releaseEvent_{false};
 };

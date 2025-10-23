@@ -7,3 +7,4 @@
 - feat(sensor): 封装 `PhotoSensor`（`include/PhotoSensor.h`/`src/PhotoSensor.cpp`），实现光电传感器的消抖、状态查询与边沿事件管理。
 - feat(motor): 新增 `MotorDriver` 模块，封装 L298N 电机启停逻辑与运行时长控制。
 - feat(app): 重写 `src/main.cpp`，构建基于状态机的送纸流程，串联传感器、日志、电机模块并加入超时保护。
+- docs(comments): 在关键源文件中补充教学向中文行内注释，帮助初学者理解状态机、消抖与 PWM 控制实现细节。

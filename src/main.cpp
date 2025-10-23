@@ -35,10 +35,12 @@ void ensureSensorActiveOnBoot() {
   const unsigned long startMs = millis();
 
   while (!g_photoSensor.isActive()) {
+    // 不断刷新传感器状态，以获取最新电平。
     g_photoSensor.update();
     if ((millis() - startMs) > HardwareConfig::kStartupSensorTimeoutMs) {
       Diagnostics::panic("上电后光电开关未触发，请检查定位与接线。");
     }
+    // 适当延时降低 CPU 占用，同时与主循环保持一致的节奏。
     delay(HardwareConfig::kMainLoopIntervalMs);
   }
 
@@ -103,6 +105,7 @@ void loop() {
         g_photoSensor.consumeReleaseEvent();
         handleReleaseEvent();
         g_state = WorkflowState::kWaitForTrigger;
+        // 记录状态切换时刻，供超时检测使用。
         g_stateStartMs = millis();
       }
       break;
@@ -112,6 +115,7 @@ void loop() {
         g_photoSensor.consumeTriggerEvent();
         Diagnostics::logInfo(F("光电开关重新触发，流程复位完毕。"));
         g_state = WorkflowState::kWaitForRelease;
+        // 记录回到起点后的时间，为下一次释放做准备。
         g_stateStartMs = millis();
       } else {
         monitorReengageTimeout();
@@ -121,11 +125,14 @@ void loop() {
 
   // 為防止极端情况下事件未被消费，额外清理一次，避免卡死。
   if (g_state == WorkflowState::kWaitForRelease && g_photoSensor.hasTriggerEvent()) {
+    // 在等待释放阶段收到触发事件说明状态已准备好，可直接清零避免重复进入。
     g_photoSensor.consumeTriggerEvent();
   }
   if (g_state == WorkflowState::kWaitForTrigger && g_photoSensor.hasReleaseEvent()) {
+    // 同理，等待触发阶段若再次收到释放事件可视为干扰信号，清除后重新等待。
     g_photoSensor.consumeReleaseEvent();
   }
 
+  // 统一的循环间隔控制，兼顾响应速度与 CPU 占用。
   delay(HardwareConfig::kMainLoopIntervalMs);
 }

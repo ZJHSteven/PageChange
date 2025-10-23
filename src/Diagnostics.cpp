@@ -40,6 +40,7 @@ void begin(unsigned long baud) {
   while (!Serial) {
     // 在部分兼容板（如 USB CDC）上需要等待串口就绪；对 Blue Pill 则会立即返回。
   }
+  // 初始化完成后输出第一条日志，确认串口链路正常。
   logInfo(F("串口日志系统已启动"));
 }
 
@@ -76,6 +77,7 @@ void logError(const char* message) {
 [[noreturn]] void panic(const char* message) {
   printPrefix("PANIC");
   Serial.println(message);
+  // flush 可以确保缓冲区数据真正发送到串口，便于在停机前读取错误信息。
   Serial.flush();
   while (true) {
     // 通过 LED 周期性闪烁也可增强可视化提示，此处为了简洁暂未加入。

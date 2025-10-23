@@ -56,6 +56,7 @@ class MotorDriver {
   void applyPwm(uint8_t speedPercent) const;
 
   HardwareConfig::MotorPins pins_;
+  // 运行状态标记与计划停机时间戳配合 update() 实现“定时停止”。
   bool running_{false};
   unsigned long stopDeadlineMs_{0};
 };
