@@ -6,3 +6,4 @@
 - feat(diagnostics): 引入 `include/Diagnostics.h` 与 `src/Diagnostics.cpp`，提供统一的串口日志、错误与停机处理接口。
 - feat(sensor): 封装 `PhotoSensor`（`include/PhotoSensor.h`/`src/PhotoSensor.cpp`），实现光电传感器的消抖、状态查询与边沿事件管理。
 - feat(motor): 新增 `MotorDriver` 模块，封装 L298N 电机启停逻辑与运行时长控制。
+- feat(app): 重写 `src/main.cpp`，构建基于状态机的送纸流程，串联传感器、日志、电机模块并加入超时保护。
