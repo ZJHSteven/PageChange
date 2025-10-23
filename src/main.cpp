@@ -1,138 +1,123 @@
 #include <Arduino.h>
 
-#include "Diagnostics.h"
-#include "HardwareConfig.h"
-#include "MotorDriver.h"
-#include "PhotoSensor.h"
+// ---------------------------------------------------------------------------
+// 引脚定义：根据实际接线修改下面的常量即可
+// ---------------------------------------------------------------------------
+const uint8_t PIN_PHOTO_SENSOR = PA0;  // 光电传感器信号脚，NPN 常开 → 遮挡时输出低电平
+const uint8_t PIN_MOTOR_IN1 = PB0;     // L298N IN1：控制电机方向
+const uint8_t PIN_MOTOR_IN2 = PB1;     // L298N IN2：控制电机方向
+const uint8_t PIN_MOTOR_ENA = PA8;     // L298N ENA：需接到支持 PWM 的引脚
 
-namespace {
+// ---------------------------------------------------------------------------
+// 行为参数：可以按实验结果调整，初学者推荐先保守设置
+// ---------------------------------------------------------------------------
+const unsigned long MOTOR_RUN_DURATION_MS = 10000UL;  // 固定运行 10 秒，可微调纸张长度
+const uint8_t MOTOR_SPEED_PERCENT = 70;               // PWM 占空比百分比，避免大电流冲击
+const bool SENSOR_ACTIVE_LOW = true;                  // NPN 常开 → 低电平表示被遮挡
+
+// ---------------------------------------------------------------------------
+// 状态变量：记录流程进度
+// ---------------------------------------------------------------------------
+bool g_hasSeenInitialBlock = false;         // 是否已经看到第一次遮挡（对齐零点）
+bool g_motorRunning = false;                // 电机是否正在运行
+bool g_cycleFinished = false;               // 是否已经完成本轮送纸流程
+unsigned long g_motorStopDeadline = 0UL;    // 计划停机的时间戳
+
+// ---------------------------------------------------------------------------
+// 工具函数
+// ---------------------------------------------------------------------------
 
 /**
- * @brief 全局对象声明为匿名命名空间内的静态存储期变量，确保只在本翻译单元使用。
+ * @brief 将百分比占空比映射到 analogWrite 需要的 0-255 数值。
+ *        说明：STM32 Arduino 内部同样使用 8 位分辨率，对初学者友好。
  */
-PhotoSensor g_photoSensor(HardwareConfig::kPhotoSensorPin);
-MotorDriver g_motor(HardwareConfig::kMotorPins);
-
-/**
- * @brief 工作流程状态，用枚举避免魔法数字，直观表达当前待处理的步骤。
- */
-enum class WorkflowState {
-  kWaitForRelease,  ///< 等待光电开关从触发状态释放，准备开始一次送纸。
-  kWaitForTrigger   ///< 等待光电开关重新被触发，代表纸张回到起点，可进入下一轮。
-};
-
-WorkflowState g_state = WorkflowState::kWaitForRelease;
-unsigned long g_stateStartMs = 0;
-
-/**
- * @brief 确保设备上电时光电开关已经被触发，否则提示用户检查。
- *
- * 初始逻辑来源于需求描述：“装在机器起点，上电后应先触发再释放”。若长时间未触发，
- * 极有可能是接线错误或开关故障，需要立即停机排查。
- */
-void ensureSensorActiveOnBoot() {
-  Diagnostics::logInfo(F("检查光电开关初始状态..."));
-  const unsigned long startMs = millis();
-
-  while (!g_photoSensor.isActive()) {
-    // 不断刷新传感器状态，以获取最新电平。
-    g_photoSensor.update();
-    if ((millis() - startMs) > HardwareConfig::kStartupSensorTimeoutMs) {
-      Diagnostics::panic("上电后光电开关未触发，请检查定位与接线。");
-    }
-    // 适当延时降低 CPU 占用，同时与主循环保持一致的节奏。
-    delay(HardwareConfig::kMainLoopIntervalMs);
+uint8_t percentToPwm(uint8_t percent) {
+  if (percent > 100) {
+    percent = 100;
   }
-
-  // 清理初始化过程中可能产生的边沿事件，防止进入主循环后误判。
-  g_photoSensor.consumeTriggerEvent();
-  g_photoSensor.consumeReleaseEvent();
-
-  Diagnostics::logInfo(F("光电开关已触发，处于初始参考位。"));
+  return static_cast<uint8_t>((percent * 255UL) / 100UL);
 }
 
 /**
- * @brief 处理光电开关释放事件：驱动电机送纸。
+ * @brief 读取光电传感器是否被遮挡。
+ *        如果是 NPN 常开型号，遮挡时输出低电平，因此需要做逻辑翻转。
  */
-void handleReleaseEvent() {
-  Diagnostics::logInfo(F("检测到光电开关释放，启动送纸电机。"));
-
-  if (g_motor.isRunning()) {
-    Diagnostics::logWarn(F("电机仍在运行，忽略重复释放事件。"));
-    return;
-  }
-
-  g_motor.requestRun(HardwareConfig::kMotorSpeedPercent,
-                     HardwareConfig::kMotorRunDurationMs);
+bool isSensorBlocked() {
+  const int rawLevel = digitalRead(PIN_PHOTO_SENSOR);
+  const bool isHigh = (rawLevel == HIGH);
+  return SENSOR_ACTIVE_LOW ? !isHigh : isHigh;
 }
 
 /**
- * @brief 在等待光电开关重新触发期间执行安全检查。
- *
- * 若超时仍未触发，打印警告提示人工介入，避免无限等待导致设备卡顿。
+ * @brief 启动电机：设置方向为“向前”并写入 PWM。
  */
-void monitorReengageTimeout() {
-  const unsigned long now = millis();
-  if ((now - g_stateStartMs) > HardwareConfig::kSensorReengageTimeoutMs) {
-    Diagnostics::logWarn(F("等待光电重新触发超时，请检查纸张是否到位。"));
-    g_stateStartMs = now;  // 重置计时，防止持续刷屏。
-  }
+void startMotor() {
+  digitalWrite(PIN_MOTOR_IN1, HIGH);  // 约定向前方向：IN1 高、IN2 低
+  digitalWrite(PIN_MOTOR_IN2, LOW);
+  analogWrite(PIN_MOTOR_ENA, percentToPwm(MOTOR_SPEED_PERCENT));
+
+  g_motorRunning = true;
+  g_motorStopDeadline = millis() + MOTOR_RUN_DURATION_MS;
 }
 
-}  // namespace
+/**
+ * @brief 停止电机：拉低控制脚并清空 PWM，避免发热。
+ */
+void stopMotor() {
+  digitalWrite(PIN_MOTOR_IN1, LOW);
+  digitalWrite(PIN_MOTOR_IN2, LOW);
+  analogWrite(PIN_MOTOR_ENA, 0);
 
+  g_motorRunning = false;
+}
+
+// ---------------------------------------------------------------------------
+// Arduino 生命周期
+// ---------------------------------------------------------------------------
 void setup() {
-  Diagnostics::begin(HardwareConfig::kSerialBaudRate);
-  Diagnostics::logInfo(F("系统启动，准备初始化硬件..."));
+  // 1. 设置引脚模式：光电使用内部上拉，L298N 引脚为输出
+  pinMode(PIN_PHOTO_SENSOR, INPUT_PULLUP);
+  pinMode(PIN_MOTOR_IN1, OUTPUT);
+  pinMode(PIN_MOTOR_IN2, OUTPUT);
+  pinMode(PIN_MOTOR_ENA, OUTPUT);
 
-  g_photoSensor.begin();
-  g_motor.begin();
-
-  ensureSensorActiveOnBoot();
-  g_stateStartMs = millis();
-
-  Diagnostics::logInfo(F("初始化完成，等待光电释放以开始送纸流程。"));
+  // 2. 上电时立刻关闭电机，避免模块上电瞬间抖动。
+  stopMotor();
 }
 
 void loop() {
-  // 定期刷新传感器与电机状态，确保状态机运行。
-  g_photoSensor.update();
-  g_motor.update();
+  const unsigned long now = millis();
+  const bool blocked = isSensorBlocked();
 
-  switch (g_state) {
-    case WorkflowState::kWaitForRelease:
-      if (g_photoSensor.hasReleaseEvent()) {
-        g_photoSensor.consumeReleaseEvent();
-        handleReleaseEvent();
-        g_state = WorkflowState::kWaitForTrigger;
-        // 记录状态切换时刻，供超时检测使用。
-        g_stateStartMs = millis();
-      }
-      break;
-
-    case WorkflowState::kWaitForTrigger:
-      if (g_photoSensor.hasTriggerEvent()) {
-        g_photoSensor.consumeTriggerEvent();
-        Diagnostics::logInfo(F("光电开关重新触发，流程复位完毕。"));
-        g_state = WorkflowState::kWaitForRelease;
-        // 记录回到起点后的时间，为下一次释放做准备。
-        g_stateStartMs = millis();
-      } else {
-        monitorReengageTimeout();
-      }
-      break;
+  // 步骤 A：等待第一次遮挡，确认打印头（或挡片）已经压在光电开关上。
+  if (!g_hasSeenInitialBlock) {
+    if (blocked) {
+      g_hasSeenInitialBlock = true;  // 记录零点，用于判断下一次释放
+    }
+    delay(5);  // 节流，避免无意义的高速轮询
+    return;
   }
 
-  // 為防止极端情况下事件未被消费，额外清理一次，避免卡死。
-  if (g_state == WorkflowState::kWaitForRelease && g_photoSensor.hasTriggerEvent()) {
-    // 在等待释放阶段收到触发事件说明状态已准备好，可直接清零避免重复进入。
-    g_photoSensor.consumeTriggerEvent();
-  }
-  if (g_state == WorkflowState::kWaitForTrigger && g_photoSensor.hasReleaseEvent()) {
-    // 同理，等待触发阶段若再次收到释放事件可视为干扰信号，清除后重新等待。
-    g_photoSensor.consumeReleaseEvent();
+  // 步骤 B：如已完成流程，只需确保电机停转并保持监听。
+  if (g_cycleFinished) {
+    if (g_motorRunning && static_cast<long>(now - g_motorStopDeadline) >= 0) {
+      stopMotor();
+    }
+    delay(5);
+    return;
   }
 
-  // 统一的循环间隔控制，兼顾响应速度与 CPU 占用。
-  delay(HardwareConfig::kMainLoopIntervalMs);
+  // 步骤 C：在看到挡片离开（释放）后，立即启动电机送纸。
+  if (!g_motorRunning && !blocked) {
+    startMotor();
+  }
+
+  // 步骤 D：到达预定时长后停止电机，标记流程结束。
+  if (g_motorRunning && static_cast<long>(now - g_motorStopDeadline) >= 0) {
+    stopMotor();
+    g_cycleFinished = true;
+  }
+
+  // 统一延时，既能抑制抖动，又能保持响应速度。
+  delay(5);
 }
